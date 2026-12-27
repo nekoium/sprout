@@ -1,75 +1,81 @@
 # Sprout
 
-[在线展览：从随机权重到两轮训练](https://nekoium.com/sprout/)
+We trained a 48.8M-parameter language model from scratch on a Mac Studio using text from 791 EPUBs. It reached a test perplexity of **3.091**. Yet in one 64-character continuation, **28 of 61** four-character windows repeated earlier text. How can both be true?
 
-我们从零训练了一个 4,877 万参数的小语言模型。它在测试片段上预测下一个 token 的困惑度是 **3.091**，但让它接着写时，一次短短的续写里，61 个四字符窗口中有 28 个已经出现过。为什么这两件事能同时发生？
+[Explore the interactive training timeline (in Chinese)](https://nekoium.com/sprout/) · [Download the V2 Best checkpoint and vocabulary](https://github.com/nekoium/sprout/releases/tag/v2-best)
 
-测试时，模型每次看到的都是原文里的前文。续写时，它看到的是自己刚选的 token。一旦开始重复，重复的片段又会成为下一次预测的条件。我们用两个实验分别观察这两种行为。
+## Two ways to test a language model
 
-## 怎么训练
+### 1. Predict the next token given the original text
 
-1. 从 791 本 EPUB 中提取文本，编码为 token。训练时每次取连续 513 个 token，前 512 个作输入，后 512 个作目标。因果掩码让每个位置只能看到当前位置及之前的内容。
-2. V1 从随机权重开始，训练了 3,830 步。进入 V2 时，词表从 8,192 项扩到 9,216 项。保留旧的嵌入行和其余模型参数，新行随机初始化，重置 AdamW 状态。下文步数均从 V2 重新计数。
-3. V2 每轮打乱训练窗口的顺序，第一轮优先安排了一部分窗口。每步 16 条序列，共 8,192 个预测位置。每轮 74,802 步，两轮共 149,604 步，耗时约 15 小时 11 分。预测位置数不等于去重后的语料量。
+During evaluation, the model always sees the original prefix. We sampled evenly spaced windows, computed mean cross-entropy, and exponentiated it to get perplexity. We used 32 batches for validation and up to 256 for testing. These are estimates from sampled windows, not a score over every token.
 
-### V2 的结构和优化
+| V2 checkpoint | Validation loss | Test perplexity |
+| --- | ---: | ---: |
+| After vocabulary expansion, before training | 1.7787 | — |
+| Step 142,500 · released checkpoint | 1.0102 | 3.091 |
+| Step 149,604 · end of epoch 2 | 1.0089 | — |
 
-| 项目 | 设置 |
+We validated at step 50, every 2,500 steps, and at each epoch boundary. We only replaced the saved checkpoint when validation loss improved by more than 0.002. That’s why the final step scored slightly better but the test run used step 142,500.
+
+**What this score leaves out:** The held-out passages came from books also used for training. The score does not measure generalization to unseen books. Only 2.64% of test tokens were individual Han characters, which also occur in Japanese. This test tells us little about Chinese writing quality.
+
+### 2. Let the model write its own context
+
+During generation, the model conditions on its own choices. Once it repeats a phrase, that repetition becomes part of the next prediction’s context.
+
+We ran the released checkpoint in a browser using FP32 WebAssembly inference. We held the Japanese prompt, seed (42), and top-k (40) fixed and varied temperature and repetition penalty. Before sampling, we adjusted each distinct token from the last 64 generated tokens once: divide nonnegative logits by the penalty and multiply negative logits by it. A penalty of 1.00 changes nothing.
+
+All four runs reached 64 tokens, each decoding to 64 characters. We slid a four-character window over each continuation, one Unicode code point at a time, counting every window that had appeared before. Windows could overlap. We excluded the prompt.
+
+| Temperature | Penalty 1.00 | Penalty 1.30 |
+| --- | ---: | ---: |
+| 0.20 | 28 / 61 | 3 / 61 |
+| 0.85 | 3 / 61 | 0 / 61 |
+
+These four runs describe one prompt and one seed. Fewer repeats don’t establish better coherence or rule out memorization. The online exhibit replays the positions of repeated windows; it does not run live inference.
+
+## How we trained Sprout
+
+V1 started from random weights and ran for 3,830 steps. For V2, we expanded the vocabulary from 8,192 to 9,216 entries, initialized the new embedding rows randomly, retained all existing weights, and reset AdamW. Step numbers above start at the V2 transition.
+
+Each training window contained 513 consecutive tokens. The first 512 were inputs and the last 512 were targets. A causal mask prevented each position from attending to future tokens. We shuffled windows each epoch, giving a subset priority in the first epoch. Each update used 16 sequences, or 8,192 prediction targets. V2 ran for two epochs of 74,802 steps each in about 15 hours and 11 minutes. Prediction targets count repeated passes over the corpus.
+
+| Component | V2 configuration |
 | --- | --- |
-| 网络 | 仅解码器 Transformer，14 层，宽度 512，上下文 512 token |
-| 自注意力 | 8 个头，每头 64 维，Q 和 K 使用 RoPE，注意力缩放系数 1/8 |
-| 前馈层 | 512 → 2,048 → 512，近似 GELU；线性投影无偏置 |
-| 归一化 | 注意力和前馈层各自先做 RMSNorm，再计算分支并加回残差；最后再做一次 RMSNorm |
-| 输出 | 共享输入嵌入与输出投影，共 48,773,632 个可训练参数 |
-| 计算 | MLX，嵌入和线性投影使用 bfloat16，计算平均交叉熵前将 logits 转为 float32 |
-| 优化器 | AdamW，β₁ = 0.9，β₂ = 0.95，权重衰减 0.1，梯度范数裁剪阈值 1 |
+| Decoder | 14 Transformer blocks, width 512, context 512 tokens |
+| Attention | 8 heads × 64 dimensions, RoPE on queries and keys, scale 1/8 |
+| Feed-forward | 512 → 2,048 → 512, approximate GELU, bias-free projections |
+| Normalization | RMSNorm before each residual branch and after the final block |
+| Output | Tied input embeddings and output projection; 48,773,632 trainable parameters |
+| Precision | MLX, bfloat16 embeddings and projections, float32 logits for cross-entropy |
+| Optimizer | AdamW, β₁ = 0.9, β₂ = 0.95, weight decay 0.1, gradient norm clipped to 1 |
 
-以从 0 开始的更新序号 `s` 计算学习率，预热和余弦衰减相乘：
+The learning rate combines warmup and cosine decay, with `s` starting at zero:
 
 ```text
 0.00028 × min((s + 1) / 350, 1) × (0.55 + 0.45 × cos(π × s / 149604))
 ```
 
-## 实验一：给定前文，能猜多准？
+## Run a training step on synthetic data
 
-在验证或测试序列上等距选取窗口起点，按训练时相同的错位方式构造输入和目标。验证用 32 批，测试最多用 256 批。先求平均交叉熵，再取自然指数得到困惑度（PPL）。这是抽样窗口上的估计，并非逐字遍历整个测试集。
+[train.py](train.py) is a compact rewrite of the MLX training core. `GPT()` defaults to the V2 architecture. `next_token_loss` shifts inputs and targets by one token. `make_step(model)` creates an update function that retains AdamW state across calls.
 
-V2 开始前的验证损失为 1.7787。第 50 步、之后每 2,500 步以及每轮结束时做验证；损失比已保存的最佳值低超过 0.002 才替换。验证损失降到了 1.0089。跑完两轮后，我们重新加载了**第 142,500 步**的参数，在测试集上得到 PPL 3.091。验证损失和测试 PPL 来自不同的数据切分。
-
-测试片段和训练片段来自同一批书，不能据此判断模型在新书上的表现。测试片段中汉字占比仅 2.64%，日文也使用汉字，因此这个数字也不能证明模型具备中文能力。
-
-## 实验二：让模型接着写，会重复多少？
-
-在浏览器中用 WebAssembly 做 FP32 推理，固定第 142,500 步的模型、同一个日文开头、随机种子 42 和 top-k 40。改变温度与重复惩罚系数。采样前，对最近 64 个已生成 token 中出现过的每个候选只调整一次：非负 logit 除以惩罚系数，负值乘以该系数。系数 1.00 表示不调整。
-
-四次都达到了 64 token 的上限，恰好各解码成 64 个字符。只统计续写部分，按 Unicode 码点逐个滑动，允许窗口重叠。每个四字符窗口只要此前出现过，就计一次重复。
-
-| 温度 | 惩罚 1.00 | 惩罚 1.30 |
-| --- | ---: | ---: |
-| 0.20 | 28 / 61 | 3 / 61 |
-| 0.85 | 3 / 61 | 0 / 61 |
-
-四次观察只能说明这一个开头、这个种子下发生了什么。重复少不代表更连贯，也不能排除模型记住训练内容。展览回放的是重复出现的位置，不是实时推理。
-
-## 在合成数据上跑一步
-
-[train.py](train.py) 是为讲解重新编写的 MLX 训练核心，不是原始训练脚本。`GPT()` 默认使用上表中的 V2 结构。`next_token_loss` 把每行最后一个 token 从输入中去掉、把第一个 token 从目标中去掉，让两者错开一位。`make_step(model)` 创建一次优化器，返回的更新函数会在各步之间保留 AdamW 状态。
-
-在独立的 Python 环境中安装 MLX，再运行冒烟测试：
+In a fresh Python environment, choose the MLX package for your platform:
 
 ```sh
-# Apple Silicon 上的 macOS
+# macOS on Apple silicon
 python -m pip install mlx==0.33.0
-# Linux CPU 环境改用：python -m pip install 'mlx[cpu]==0.33.0'
+# On Linux CPU, use this instead: python -m pip install 'mlx[cpu]==0.33.0'
 python train.py
 ```
 
-测试先按默认模型的张量形状核对参数量，再用随机初始化的缩小模型（2 层、宽度 64、2 个头、64 个候选 token）跑一次更新。输入是两行各 17 个随机整数，每行产生 16 个预测位置。测试检查输出形状、损失和梯度范数是否有限，以及共享嵌入是否真的发生了变化。已在 Linux CPU 上用 MLX 0.33.0 验证。
+The smoke test checks the full parameter count from tensor shapes, then updates a small randomly initialized model (2 layers, width 64, 2 heads, vocabulary size 64). Two rows of 17 random IDs yield 16 targets each. It checks the output shape, finite loss and gradient norm, and that the tied embedding changes. We tested this on Linux CPU with MLX 0.33.0.
 
-脚本不读取训练数据，也不保存参数。它省略了文本编码、V1 权重迁移与扩表、窗口排序、完整训练循环、验证和检查点选择。合成测试只验证训练步骤能运行，不能复现上面的损失或困惑度。
+The script reads no training data and saves no weights. It omits encoding, V1 migration, window ordering, the full training loop, validation, and checkpoint selection. It tests the update, not the published training metrics.
 
-## 可以核对什么？
+Run `node check.mjs` without dependencies to verify the parameter count and the table of repeated windows against recorded end positions. The script can also count repeats in your own strings. It does not run the model or reconstruct the continuations.
 
-用 Node.js 运行 `node check.mjs`，无需安装依赖。脚本按结构计算参数量，并从展览记录的重复窗口结束位置核对表格。它也提供了对自备字符串统计重复位置的函数。脚本不运行模型，不能独立验证训练指标或还原续写。
+## Release and scope
 
-[下载 Sprout V2 Best 权重与词表](https://github.com/nekoium/sprout/releases/tag/v2-best)（第 142,500 步，原始 MLX 参数名与整理版 train.py 的对应关系见发布说明）。不提供书目、训练数据、提示文本或生成样本。数据授权和模型记忆风险需要单独审查。仓库中的原创代码按 [MIT 许可](LICENSE) 发布，许可不涉及数据或模型。
+The [V2 Best release](https://github.com/nekoium/sprout/releases/tag/v2-best) includes the original FP32 weights, vocabulary, checksums, and a parameter-name mapping for `train.py`. We do not distribute the book list, corpus, prompts, or generated samples. Data rights and memorization risks require separate review. The [MIT license](LICENSE) applies only to the original code, not to the model or training data.
